@@ -191,31 +191,32 @@ static __nocfi unsigned int vc_repl_jiffies_to_msecs(const unsigned long j)
 	return ret;
 }
 
-static __nocfi unsigned long vc_repl_msecs_to_jiffies(const unsigned int m)
+static __nocfi int vc_repl_kstrtoint(const char *s, unsigned int base, int *res)
 {
-	struct hk_redir *r = vc_handle("msecs_to_jiffies");
-	unsigned long (*orig)(const unsigned int);
-	unsigned long ret;
+	struct hk_redir *r = vc_handle("kstrtoint");
+	int (*orig)(const char *, unsigned int, int *);
+	int ret;
 
 	if (!r || !r->orig)
-		return 0;
-	orig = (unsigned long (*)(const unsigned int))r->orig;
-	ret = orig(m);
+		return -EINVAL;
+	orig = (int (*)(const char *, unsigned int, int *))r->orig;
+	ret = orig(s, base, res);
 	if (r->how == HK_REDIR_KPROBE)
 		hk_redir_leave(r);
 	return ret;
 }
 
-static __nocfi unsigned int vc_repl_jiffies_to_usecs(const unsigned long j)
+static __nocfi int vc_repl_kstrtouint(const char *s, unsigned int base,
+				      unsigned int *res)
 {
-	struct hk_redir *r = vc_handle("jiffies_to_usecs");
-	unsigned int (*orig)(const unsigned long);
-	unsigned int ret;
+	struct hk_redir *r = vc_handle("kstrtouint");
+	int (*orig)(const char *, unsigned int, unsigned int *);
+	int ret;
 
 	if (!r || !r->orig)
-		return 0;
-	orig = (unsigned int (*)(const unsigned long))r->orig;
-	ret = orig(j);
+		return -EINVAL;
+	orig = (int (*)(const char *, unsigned int, unsigned int *))r->orig;
+	ret = orig(s, base, res);
 	if (r->how == HK_REDIR_KPROBE)
 		hk_redir_leave(r);
 	return ret;
@@ -235,8 +236,8 @@ static const struct vc_local_sym g_local_syms[] = {
 	{ "vc_repl_simple_strtoull", vc_repl_simple_strtoull },
 	{ "vc_repl_simple_strtoll", vc_repl_simple_strtoll },
 	{ "vc_repl_jiffies_to_msecs", vc_repl_jiffies_to_msecs },
-	{ "vc_repl_msecs_to_jiffies", vc_repl_msecs_to_jiffies },
-	{ "vc_repl_jiffies_to_usecs", vc_repl_jiffies_to_usecs },
+	{ "vc_repl_kstrtoint", vc_repl_kstrtoint },
+	{ "vc_repl_kstrtouint", vc_repl_kstrtouint },
 };
 
 static unsigned long __nocfi test_resolve(const char *name)
@@ -273,8 +274,8 @@ static int run_selftest(void)
 		{ "simple_strtoull", "vc_repl_simple_strtoull" },
 		{ "simple_strtoll", "vc_repl_simple_strtoll" },
 		{ "jiffies_to_msecs", "vc_repl_jiffies_to_msecs" },
-		{ "msecs_to_jiffies", "vc_repl_msecs_to_jiffies" },
-		{ "jiffies_to_usecs", "vc_repl_jiffies_to_usecs" },
+		{ "kstrtoint", "vc_repl_kstrtoint" },
+		{ "kstrtouint", "vc_repl_kstrtouint" },
 	};
 	struct vc_result res;
 	struct vc_opts opts;
