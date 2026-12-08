@@ -13,6 +13,8 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/wait.h>
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/printk.h>
@@ -107,6 +109,8 @@ static char *pw_app_dir;
 static bool pw_inited;
 static DEFINE_MUTEX(pw_refresh_lock);
 static DEFINE_MUTEX(pw_uids_lock);
+static atomic_t pw_cb_active = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(pw_cb_wait);
 static LIST_HEAD(pw_uids);
 static LIST_HEAD(pw_seen);
 static u32 pw_manager_appid;
@@ -528,9 +532,14 @@ int pkgwatch_refresh(void)
 	on_manager_priv = pw_cfg.priv;
 	manager_uid = uid;
 out:
-	mutex_unlock(&pw_refresh_lock);
 	if (on_manager)
+		atomic_inc(&pw_cb_active);
+	mutex_unlock(&pw_refresh_lock);
+	if (on_manager) {
 		on_manager(manager_uid, walk.apk, on_manager_priv);
+		if (atomic_dec_and_test(&pw_cb_active))
+			wake_up_all(&pw_cb_wait);
+	}
 	return ret;
 }
 
@@ -584,10 +593,13 @@ int pkgwatch_prune(bool (*keep)(uid_t uid, const char *pkg, void *arg),
 		strscpy(entry->pkg, u->pkg, PW_PKG_MAX);
 		list_add_tail(&entry->list, &snapshot);
 	}
+	atomic_inc(&pw_cb_active);
 	mutex_unlock(&pw_uids_lock);
 
 	list_for_each_entry(entry, &snapshot, list)
 		entry->keep = keep(entry->uid, entry->pkg, arg);
+	if (atomic_dec_and_test(&pw_cb_active))
+		wake_up_all(&pw_cb_wait);
 
 	mutex_lock(&pw_uids_lock);
 	if (!pw_inited) {
@@ -892,6 +904,8 @@ void pkgwatch_exit(void)
 
 	pw_manager_appid = 0;
 	pw_manager_valid = false;
-	memset(&pw_cfg, 0, sizeof(pw_cfg));
 	mutex_unlock(&pw_refresh_lock);
+
+	wait_event(pw_cb_wait, atomic_read(&pw_cb_active) == 0);
+	memset(&pw_cfg, 0, sizeof(pw_cfg));
 }

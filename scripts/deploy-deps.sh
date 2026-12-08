@@ -36,13 +36,17 @@ deploy_one() {
 	rev=$2
 	dest=$MODDIR/deps/$name
 
-	if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -d "$dest" ]; then
+	if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -d "$dest" ]; }; then
 		echo "dependency destination is not a directory: $dest" >&2
 		exit 1
 	fi
 	if [ -d "$dest" ]; then
 		validate_dep "$name" "$dest" || exit 1
-		if [ -n "$rev" ] && [ -d "$dest/.git" ]; then
+		if [ -n "$rev" ]; then
+			if [ ! -e "$dest/.git" ]; then
+				echo "cannot verify rev $rev for non-git directory: $dest" >&2
+				exit 1
+			fi
 			cur=$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)
 			want=$(git -C "$dest" rev-parse "${rev}^{commit}" 2>/dev/null || true)
 			if [ -z "$want" ] || [ "$cur" != "$want" ]; then

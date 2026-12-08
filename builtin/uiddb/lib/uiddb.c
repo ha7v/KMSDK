@@ -5,6 +5,7 @@
  * based on https://github.com/tiann/KernelSU
  */
 
+#include <linux/atomic.h>
 #include <linux/err.h>
 #include <linux/hashtable.h>
 #include <linux/kernel.h>
@@ -18,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/wait.h>
 
 #include "kfile.h"
 #include "uiddb.h"
@@ -36,6 +38,8 @@ struct uiddb_node {
 
 static DEFINE_HASHTABLE(uiddb_hash, UIDDB_HASH_BITS);
 static DEFINE_MUTEX(uiddb_lock);
+static atomic_t uiddb_cb_active = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(uiddb_cb_wait);
 static char *uiddb_path;
 static int (*uiddb_validate)(const void *rec, u32 version);
 static void (*uiddb_migrate)(void *rec, u32 from_version);
@@ -193,6 +197,7 @@ void uiddb_exit(void)
 	uiddb_record_size = 0;
 	mutex_unlock(&uiddb_lock);
 
+	wait_event(uiddb_cb_wait, atomic_read(&uiddb_cb_active) == 0);
 	synchronize_rcu();
 	kfree(path);
 }
@@ -245,10 +250,17 @@ int uiddb_set(uid_t uid, const void *rec)
 	}
 	validate = uiddb_validate;
 	version = uiddb_version;
+	if (validate)
+		atomic_inc(&uiddb_cb_active);
 	mutex_unlock(&uiddb_lock);
 
-	if (validate && validate(rec, version))
-		return -EINVAL;
+	if (validate) {
+		ret = validate(rec, version);
+		if (atomic_dec_and_test(&uiddb_cb_active))
+			wake_up_all(&uiddb_cb_wait);
+		if (ret)
+			return -EINVAL;
+	}
 
 	mutex_lock(&uiddb_lock);
 	if (!uiddb_ready || uiddb_version != version) {
@@ -385,6 +397,7 @@ int uiddb_load(void)
 	size_t cap_max;
 	size_t rec_len;
 	size_t payload;
+	bool valid;
 	int ret = 0;
 
 	if (!READ_ONCE(uiddb_ready)) {
@@ -481,13 +494,26 @@ int uiddb_load(void)
 		memcpy(&uid, pos, sizeof(uid));
 		memcpy(scratch, pos + UIDDB_REC_HDR_LEN, record_size);
 
-		if (file_hdr[1] < version && migrate) {
-			migrate(scratch, file_hdr[1]);
-		}
-		if (validate && validate(scratch, version)) {
-			pos += rec_len;
-			payload -= rec_len;
-			continue;
+		if ((file_hdr[1] < version && migrate) || validate) {
+			mutex_lock(&uiddb_lock);
+			if (!uiddb_ready || uiddb_record_size != record_size) {
+				mutex_unlock(&uiddb_lock);
+				ret = -ENODATA;
+				break;
+			}
+			atomic_inc(&uiddb_cb_active);
+			mutex_unlock(&uiddb_lock);
+
+			if (file_hdr[1] < version && migrate)
+				migrate(scratch, file_hdr[1]);
+			valid = !validate || !validate(scratch, version);
+			if (atomic_dec_and_test(&uiddb_cb_active))
+				wake_up_all(&uiddb_cb_wait);
+			if (!valid) {
+				pos += rec_len;
+				payload -= rec_len;
+				continue;
+			}
 		}
 
 		mutex_lock(&uiddb_lock);
@@ -513,35 +539,78 @@ int uiddb_load(void)
 
 int uiddb_prune(bool (*keep)(uid_t uid, const void *rec, void *arg), void *arg)
 {
+	LIST_HEAD(snapshot);
+	struct uiddb_prune_entry {
+		struct list_head list;
+		uid_t uid;
+		bool keep;
+		u8 rec[] __aligned(sizeof(u64));
+	} *entry, *entry_next;
 	struct uiddb_node *node;
-	struct hlist_node *tmp;
+	u32 record_size;
 	int pruned = 0;
 	int bucket;
-
-	if (!READ_ONCE(uiddb_ready)) {
-		return -ENODATA;
-	}
-	if (!keep) {
-		return -EINVAL;
-	}
+	int ret = 0;
 
 	mutex_lock(&uiddb_lock);
 	if (!uiddb_ready) {
-		mutex_unlock(&uiddb_lock);
-		return -ENODATA;
+		ret = -ENODATA;
+		goto unlock;
 	}
-	hash_for_each_safe (uiddb_hash, bucket, tmp, node, list) {
-		if (keep(node->uid, node->rec, arg)) {
-			continue;
+	if (!keep) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	record_size = uiddb_record_size;
+	hash_for_each(uiddb_hash, bucket, node, list) {
+		entry = kvzalloc(struct_size(entry, rec, record_size),
+				 GFP_KERNEL);
+		if (!entry) {
+			ret = -ENOMEM;
+			goto unlock;
 		}
-		hlist_del_rcu(&node->list);
-		uiddb_num--;
-		uiddb_node_put(node);
-		pruned++;
+		entry->uid = node->uid;
+		memcpy(entry->rec, node->rec, record_size);
+		list_add_tail(&entry->list, &snapshot);
 	}
+	atomic_inc(&uiddb_cb_active);
 	mutex_unlock(&uiddb_lock);
 
-	return pruned;
+	list_for_each_entry(entry, &snapshot, list)
+		entry->keep = keep(entry->uid, entry->rec, arg);
+	if (atomic_dec_and_test(&uiddb_cb_active))
+		wake_up_all(&uiddb_cb_wait);
+
+	mutex_lock(&uiddb_lock);
+	if (!uiddb_ready || uiddb_record_size != record_size) {
+		ret = -ENODATA;
+	} else {
+		list_for_each_entry(entry, &snapshot, list) {
+			node = uiddb_find(entry->uid);
+			if (!node)
+				continue;
+			if (entry->keep ||
+			    memcmp(node->rec, entry->rec, record_size))
+				continue;
+			hlist_del_rcu(&node->list);
+			uiddb_num--;
+			uiddb_node_put(node);
+			pruned++;
+		}
+		ret = pruned;
+	}
+	mutex_unlock(&uiddb_lock);
+	goto free_snapshot;
+
+unlock:
+	mutex_unlock(&uiddb_lock);
+free_snapshot:
+	list_for_each_entry_safe(entry, entry_next, &snapshot, list) {
+		list_del(&entry->list);
+		kvfree(entry);
+	}
+	return ret;
 }
 
 int uiddb_foreach(int (*cb)(uid_t uid, const void *rec, void *arg), void *arg)

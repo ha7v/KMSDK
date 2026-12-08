@@ -156,8 +156,8 @@ int atmm_translate_fault(pid_t pid, unsigned long va, unsigned long *pa,
 
 	local_irq_save(flags);
 	ttbr0 = read_sysreg_s(SYS_TTBR0_EL1);
-	new_ttbr0 = ((u64)ASID(mm) << 48) | virt_to_phys(mm->pgd) |
-		    (ttbr0 & 1ULL);
+	new_ttbr0 = ((u64)ASID(mm) << 48) |
+		    phys_to_ttbr(virt_to_phys(mm->pgd)) | (ttbr0 & 1ULL);
 	dsb(ish);
 	asm volatile("msr ttbr0_el1, %0" : : "r"(new_ttbr0));
 	dsb(ish);
@@ -181,7 +181,7 @@ int atmm_translate_fault(pid_t pid, unsigned long va, unsigned long *pa,
 		if (ret)
 			return ret;
 	} else {
-		out = ((par >> 12) & 0xFFFFFFFFFULL) << 12 | (va & 0xFFF);
+		out = (par & 0x000FFFFFFFFFF000ULL) | (va & 0xFFF);
 		mmput(mm);
 	}
 

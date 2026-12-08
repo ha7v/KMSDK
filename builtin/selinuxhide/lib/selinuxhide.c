@@ -430,16 +430,19 @@ static __nocfi noinline u32 call_current_sid(void)
 static bool slh_perm_ok(u32 tsid, u32 bit)
 {
 	void *pol;
+	bool ok = false;
 	u32 ssid;
 
 	if (!slh_class_security || !bit || !slh_fn_current_sid)
 		return false;
 	ssid = call_current_sid();
+	rcu_read_lock();
 	pol = sepolicy_live_policy();
-	if (!pol)
-		return false;
-	return sepolicy_policy_has_perm(pol, ssid, tsid, slh_class_security,
-					bit);
+	if (pol)
+		ok = sepolicy_policy_has_perm(pol, ssid, tsid,
+					      slh_class_security, bit);
+	rcu_read_unlock();
+	return ok;
 }
 
 static void slh_fill_status_stock(void *page)
@@ -710,10 +713,7 @@ void selinuxhide_exit(void)
 		hk_lsm_exit();
 		slh_lsm_ready = false;
 	}
-	if (slh_status_page) {
-		__free_page(slh_status_page);
-		slh_status_page = NULL;
-	}
+	/* open status files and mmaps retain this page for their lifetime */
 	if (slh_alt_owned)
 		sepolicy_free_backup_policy(slh_alt);
 	slh_alt = NULL;

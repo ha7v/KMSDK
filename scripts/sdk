@@ -123,6 +123,16 @@ audit)
 		done
 		return 1
 	}
+	has_local_header() {
+		h=$1
+		[ -f "src/$h" ] || [ -f "lib/$h" ] && return 0
+		for d in src lib; do
+			[ -d "$d" ] || continue
+			found=$(find "$d" -type f -path "*/$h" -print 2>/dev/null | head -n 1)
+			[ -n "$found" ] && return 0
+		done
+		return 1
+	}
 	[ -f deps.lst ] || { echo "no deps.lst, run sdk add first"; exit 1; }
 	refs_tmp=.sdk-audit-refs.$$
 	: > "$refs_tmp"
@@ -154,7 +164,7 @@ audit)
 				echo "referenced but missing: $lib (sdk add $lib)"
 				missing=1
 			fi
-		elif [ ! -f "src/$h" ] && [ ! -f "lib/$h" ] && [ ! -d deps ]; then
+		elif ! has_local_header "$h"; then
 			echo "unresolved header: $h (run sdk install)"
 			missing=1
 		fi

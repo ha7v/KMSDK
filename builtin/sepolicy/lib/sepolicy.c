@@ -1522,7 +1522,9 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 	void *match = NULL;
 	void *last = NULL;
 	void *old_trans = NULL;
+	bool had_ttype;
 	u32 src_val;
+	u32 tgt_val;
 	u32 dfl_val;
 	int variant;
 	int ret;
@@ -1544,8 +1546,9 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 		return -ENODATA;
 
 	src_val = sp_read_u32(src, sp_l.td_value);
+	tgt_val = sp_read_u32(tgt, sp_l.td_value);
 	dfl_val = sp_read_u32(dfl, sp_l.td_value);
-	key.ttype = sp_read_u32(tgt, sp_l.td_value);
+	key.ttype = tgt_val;
 	key.tclass = sp_read_u32(cls, sp_l.cd_value);
 	key.name = name;
 
@@ -1563,16 +1566,20 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 		trans = sp_read_ptr(trans, sp_l.ft_next);
 	}
 
-	ret = sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
-				   sp_read_u32(tgt, sp_l.td_value), 1);
-	if (ret)
-		return ret;
+	had_ttype = sp_f.ebitmap_get_bit((char *)db + sp_l.pd_ft_ttypes,
+					 tgt_val);
+	if (!had_ttype) {
+		ret = sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
+					   tgt_val, 1);
+		if (ret)
+			return ret;
+	}
 
 	if (match) {
 		ret = sp_f.ebitmap_set_bit((char *)match + sp_l.ft_stypes,
 					   src_val - 1, 1);
 		if (ret)
-			return ret;
+			goto out_ttype;
 		if (old_trans)
 			sp_f.ebitmap_set_bit((char *)old_trans + sp_l.ft_stypes,
 					     src_val - 1, 0);
@@ -1580,8 +1587,10 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 	}
 
 	trans = kzalloc(sp_l.size_ft_datum, GFP_KERNEL);
-	if (!trans)
-		return -ENOMEM;
+	if (!trans) {
+		ret = -ENOMEM;
+		goto out_ttype;
+	}
 	sp_write_ptr(trans, sp_l.ft_next, NULL);
 	sp_write_u32(trans, sp_l.ft_otype, dfl_val);
 	ret = sp_f.ebitmap_set_bit((char *)trans + sp_l.ft_stypes,
@@ -1629,6 +1638,10 @@ out_stypes:
 	sp_f.ebitmap_set_bit((char *)trans + sp_l.ft_stypes, src_val - 1, 0);
 out_trans:
 	kfree(trans);
+out_ttype:
+	if (!had_ttype)
+		sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
+				     tgt_val, 0);
 	return ret;
 }
 
