@@ -1,0 +1,48 @@
+name: Verify KMSDK Builtins and Scripts
+on:
+  push:
+    branches:
+      - ci-verify
+  workflow_dispatch:
+
+jobs:
+  scripts-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: POSIX shell syntax and smoke check
+        run: |
+          sh -n scripts/deploy-deps.sh scripts/sdk scripts/sync.sh
+          bash -n scripts/deploy-deps.sh scripts/sdk scripts/sync.sh
+          ./scripts/sdk ls
+
+  build-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260313
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy deps via KMSDK deploy-deps.sh
+        run: |
+          ./scripts/deploy-deps.sh "$(pwd)"
+      - name: Build all 20 builtins (-Werror) and vc_selftest.ko
+        run: |
+          make VER=${{ matrix.kmi }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmsdk-verify-${{ matrix.kmi }}
+          path: |
+            out/${{ matrix.kmi }}/vc_selftest.ko
+            out/${{ matrix.kmi }}/kmsdk_builtins_check.ko
