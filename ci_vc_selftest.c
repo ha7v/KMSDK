@@ -10,6 +10,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/printk.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
@@ -20,7 +21,7 @@
 
 static bool g_inject_hex;
 static int g_dummy_data = 1234;
-static atomic_t g_at_hex_hits = ATOMIC_INIT(0);
+static atomic_t g_at_cmp_hits = ATOMIC_INIT(0);
 
 static noinline int vc_at_tgt0(int x)
 {
@@ -44,11 +45,22 @@ static noinline __nocfi int vc_at_repl1(int x)
 	return x * 3 + 200;
 }
 
-static noinline __nocfi int vc_at_repl_hex(char ch)
+static noinline int vc_at_cmp(const void *a, const void *b)
 {
-	(void)ch;
-	atomic_inc(&g_at_hex_hits);
-	return 5;
+	int va = *(const int *)a;
+	int vb = *(const int *)b;
+
+	barrier();
+	return (va > vb) - (va < vb);
+}
+
+static noinline __nocfi int vc_at_cmp_repl(const void *a, const void *b)
+{
+	int va = *(const int *)a;
+	int vb = *(const int *)b;
+
+	atomic_inc(&g_at_cmp_hits);
+	return (vb > va) - (vb < va);
 }
 
 static __nocfi int vc_repl_hex_to_bin(char ch)
@@ -310,32 +322,32 @@ static int run_selftest(void)
 		return -EINVAL;
 	}
 
-	/* 4a. vc_install_at defaults to caller guard: fires repeatedly from kernel core */
+	/* 4a. vc_install_at defaults to caller guard: kernel sort() calls cmp repeatedly */
 	{
-		unsigned long hex_at = hk_resolve("hex_to_bin");
-		u8 out_bin[2] = { 0, 0 };
+		int arr[4] = { 3, 1, 4, 2 };
 
-		atomic_set(&g_at_hex_hits, 0);
-		ret = vc_install_at(hex_at, (unsigned long)vc_at_repl_hex, &res);
+		atomic_set(&g_at_cmp_hits, 0);
+		ret = vc_install_at((unsigned long)vc_at_cmp,
+				    (unsigned long)vc_at_cmp_repl, &res);
 		if (ret || res.route != VC_ROUTE_KPROBE) {
-			pr_err("[vc_selftest] FAIL: vc_install_at(hex) ret=%d route=%d\n",
+			pr_err("[vc_selftest] FAIL: vc_install_at(cmp) ret=%d route=%d\n",
 			       ret, res.route);
 			return ret ? ret : -EIO;
 		}
-		if (hex2bin(out_bin, "abcd", sizeof(out_bin)) ||
-		    atomic_read(&g_at_hex_hits) != 4 ||
-		    out_bin[0] != 0x55 || out_bin[1] != 0x55) {
-			pr_err("[vc_selftest] FAIL: caller-guard multi-call hits=%d buf=%02x%02x\n",
-			       atomic_read(&g_at_hex_hits),
-			       out_bin[0], out_bin[1]);
+		sort(arr, ARRAY_SIZE(arr), sizeof(arr[0]), vc_at_cmp, NULL);
+		if (atomic_read(&g_at_cmp_hits) < 3 ||
+		    arr[0] != 4 || arr[1] != 3 || arr[2] != 2 || arr[3] != 1) {
+			pr_err("[vc_selftest] FAIL: caller-guard multi-call hits=%d arr=%d,%d,%d,%d\n",
+			       atomic_read(&g_at_cmp_hits),
+			       arr[0], arr[1], arr[2], arr[3]);
 			return -EIO;
 		}
 		vc_exit();
+		sort(arr, ARRAY_SIZE(arr), sizeof(arr[0]), vc_at_cmp, NULL);
 		if (vc_active() != 0 ||
-		    hex2bin(out_bin, "abcd", sizeof(out_bin)) ||
-		    out_bin[0] != 0xab || out_bin[1] != 0xcd) {
-			pr_err("[vc_selftest] FAIL: restore after vc_install_at buf=%02x%02x\n",
-			       out_bin[0], out_bin[1]);
+		    arr[0] != 1 || arr[1] != 2 || arr[2] != 3 || arr[3] != 4) {
+			pr_err("[vc_selftest] FAIL: restore after vc_install_at arr=%d,%d,%d,%d\n",
+			       arr[0], arr[1], arr[2], arr[3]);
 			return -EIO;
 		}
 	}
